@@ -1,11 +1,14 @@
 // =====================================================================
 // OSK Zdzich – LP demonstracyjna
 // Zakres: animacje, nawigacja, walidacja formularza (symulacja),
-// sygnały do lokalnej tablicy dataLayer (wejście dla GTM).
+// sygnały do lokalnej tablicy dataLayer (wejście dla GTM),
+// obsługa zmiany zgód Cookiebot.
 // Brak żądań sieciowych i brak przekazywania danych z pól do URL.
+// Pomiar (GA4) wysyła wyłącznie GTM, po uzyskaniu zgody. Ten plik
+// tylko dodaje sygnały do dataLayer.
 // =====================================================================
 
-// Lokalna warstwa danych. Sama tablica niczego nie wysyła do Google ani Meta.
+// Lokalna warstwa danych. Nie nadpisuje tablicy utworzonej wcześniej przez GTM.
 window.dataLayer = window.dataLayer || [];
 
 // Jedno miejsce wysyłania sygnałów. W parametrach nigdy nie ma wartości pól.
@@ -16,7 +19,56 @@ function pushEvent(eventName, params) {
 // Klasa "js" włącza animacje, które bez skryptu zostałyby ukryte
 document.documentElement.classList.add('js');
 
+// Przewijanie: bez animacji, gdy użytkownik wyłączył ruch w systemie
+function scrollBehavior() {
+    return window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches
+        ? 'auto'
+        : 'smooth';
+}
+
+// ---------------------------------------------------------------------
+// Zgody Cookiebot: przeładowanie strony po COFNIĘCIU wcześniej udzielonej
+// kategorii, aby już załadowane biblioteki nie działały dalej.
+// Porównujemy poprzedni i nowy stan z TEJ SAMEJ wizyty na stronie.
+// Po przeładowaniu poprzedni stan jest pusty, więc pętla nie powstaje.
+// Listener jest rejestrowany od razu, bo Cookiebot (ładowany przez GTM)
+// może zgłosić gotowość, zanim wykona się DOMContentLoaded.
+// ---------------------------------------------------------------------
+let previousConsent = null;
+
+function readConsent() {
+    const c = window.Cookiebot && window.Cookiebot.consent;
+    if (!c) return null;
+    return {
+        preferences: !!c.preferences,
+        statistics: !!c.statistics,
+        marketing: !!c.marketing
+    };
+}
+
+function handleConsentReady() {
+    const current = readConsent();
+    if (!current) return;
+
+    if (previousConsent) {
+        const revoked = Object.keys(current).some((key) => previousConsent[key] && !current[key]);
+        if (revoked) {
+            window.location.reload();
+            return;
+        }
+    }
+    previousConsent = current;
+}
+
+window.addEventListener('CookiebotOnConsentReady', handleConsentReady);
+
 document.addEventListener('DOMContentLoaded', () => {
+
+    // Jeśli Cookiebot zdążył już zgłosić decyzję przed tym momentem,
+    // zapamiętaj stan jako punkt odniesienia.
+    if (previousConsent === null && window.Cookiebot && window.Cookiebot.hasResponse) {
+        previousConsent = readConsent();
+    }
 
     // ------------------------------------------------------------
     // 1. Logo: powrót na górę
@@ -25,7 +77,7 @@ document.addEventListener('DOMContentLoaded', () => {
     if (logoContainer) {
         logoContainer.addEventListener('click', (e) => {
             e.preventDefault();
-            window.scrollTo({ top: 0, behavior: 'smooth' });
+            window.scrollTo({ top: 0, behavior: scrollBehavior() });
         });
     }
 
@@ -44,24 +96,12 @@ document.addEventListener('DOMContentLoaded', () => {
         texts.forEach((t) => t.classList.add('visible'));
     }
 
-    // ------------------------------------------------------------
-    // 3. Sygnał section_view dla sekcji oferty (raz na wyświetlenie strony)
-    // ------------------------------------------------------------
-    const offerSection = document.getElementById('oferta');
-    if (offerSection && 'IntersectionObserver' in window) {
-        const offerObserver = new IntersectionObserver((entries) => {
-            entries.forEach((entry) => {
-                if (entry.isIntersecting) {
-                    pushEvent('section_view', { section_id: 'oferta' });
-                    offerObserver.disconnect();
-                }
-            });
-        }, { threshold: 0.3 });
-        offerObserver.observe(offerSection);
-    }
+    // UWAGA: sygnał section_view dla #oferta wysyła teraz GTM
+    // (reguła Element Visibility: ID "oferta", 50%, 2000 ms, raz na stronę).
+    // Nie dodajemy go w kodzie, żeby uniknąć zdublowanych zdarzeń.
 
     // ------------------------------------------------------------
-    // 4. CTA: przewinięcie do formularza + sygnał cta_click
+    // 3. CTA: przewinięcie do formularza + sygnał cta_click
     //    Sygnał tylko przy prawdziwym kliknięciu użytkownika (isTrusted).
     // ------------------------------------------------------------
     const form = document.getElementById('lead-form');
@@ -74,13 +114,29 @@ document.addEventListener('DOMContentLoaded', () => {
                 pushEvent('cta_click', { cta_location: cta.dataset.ctaLocation });
             }
             if (form) {
-                form.scrollIntoView({ behavior: 'smooth', block: 'center' });
+                form.scrollIntoView({ behavior: scrollBehavior(), block: 'center' });
                 if (firstField) {
                     setTimeout(() => firstField.focus({ preventScroll: true }), 500);
                 }
             }
         });
     });
+
+    // ------------------------------------------------------------
+    // 4. Ustawienia prywatności (zmiana decyzji także po zamknięciu banera)
+    // ------------------------------------------------------------
+    const consentBtn = document.getElementById('zmien-zgody');
+    const consentStatus = document.getElementById('consent-status');
+    if (consentBtn) {
+        consentBtn.addEventListener('click', () => {
+            if (window.Cookiebot && typeof window.Cookiebot.renew === 'function') {
+                if (consentStatus) consentStatus.textContent = '';
+                window.Cookiebot.renew();
+            } else if (consentStatus) {
+                consentStatus.textContent = 'Mechanizm wyboru zgód nie jest teraz dostępny. Odśwież stronę lub wyłącz blokowanie skryptów i spróbuj ponownie.';
+            }
+        });
+    }
 
     // ------------------------------------------------------------
     // 5. Formularz demonstracyjny
@@ -191,7 +247,8 @@ document.addEventListener('DOMContentLoaded', () => {
         successBox.textContent = 'Demonstracja zakończona — dane nie zostały wysłane';
         successBox.hidden = false;
 
-        // Sygnał lead_success: tylko tutaj, najwyżej raz, bez wartości pól
+        // Sygnał lead_success: tylko tutaj, najwyżej raz, bez wartości pól.
+        // W GTM trafia do GA4 jako generate_lead (po zgodzie analytics_storage).
         pushEvent('lead_success', { form_id: form.id });
     });
 
@@ -209,19 +266,4 @@ document.addEventListener('DOMContentLoaded', () => {
             }
         }
     });
-
-    // ------------------------------------------------------------
-    // 6. Zmiana zgód (miejsce na CMP, np. Cookiebot na spotkaniu 3)
-    // ------------------------------------------------------------
-    const consentBtn = document.getElementById('zmien-zgody');
-    const consentStatus = document.getElementById('consent-status');
-    if (consentBtn) {
-        consentBtn.addEventListener('click', () => {
-            if (window.Cookiebot && typeof window.Cookiebot.renew === 'function') {
-                window.Cookiebot.renew();
-            } else if (consentStatus) {
-                consentStatus.textContent = 'Mechanizm wyboru zgód (CMP) nie jest jeszcze podłączony. Zostanie dodany w kolejnym etapie projektu.';
-            }
-        });
-    }
 });
